@@ -750,7 +750,16 @@ def convert_efmi_to_bem(
     for efmi_cid, native_comp in sorted(matched_by_efmi.items()):
         nid = int(native_comp['id'])
         efmi_comp = parsed.components.get(efmi_cid)
-        if efmi_comp is None or efmi_comp.texture_only_passthrough:
+        if efmi_comp is None:
+            continue
+        if efmi_comp.texture_only_passthrough:
+            # Empty callbacks that intercept a native component without drawing
+            # anything hide that component; CPU-posed passthrough keeps it so
+            # material/texture overrides can be attached (e.g. brow/facial parts).
+            if not efmi_comp.cpu_posed and not efmi_comp.draws and not efmi_comp.pass_through_conditions:
+                operations_v10[nid] = {'target': nid, 'operation': 'hide'}
+                component_rules_v11[nid] = {'target': nid, 'candidates': [{'when': True, 'operation': 'hide'}]}
+                hidden_count += 1
             continue
 
         print(
@@ -788,7 +797,7 @@ def convert_efmi_to_bem(
             )
 
         if not candidate_draws:
-            if efmi_comp.draws:
+            if not efmi_comp.cpu_posed and not efmi_comp.pass_through_conditions:
                 operations_v10[nid] = {'target': nid, 'operation': 'hide'}
                 component_rules_v11[nid] = {'target': nid, 'candidates': [{'when': True, 'operation': 'hide'}]}
                 hidden_count += 1
