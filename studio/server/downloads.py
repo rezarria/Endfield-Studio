@@ -443,10 +443,8 @@ class DownloadManager:
                     outcome['ecosystem'] = 'eff'
                     deploy_state = 'queued_convert'
                 elif target_eco == 'bem':
-                    from studio.ecosystems.bem.converter import (
-                        convert_efmi_to_bem,
-                        sanitize_package_id,
-                    )
+                    from studio.ecosystems.bem.converter import sanitize_package_id
+                    from studio.ecosystems.bem.forge import convert_efmi_to_bem_auto
                     from studio.ecosystems.bem.library import import_bem_source
                     bem_out_dir = self.ctx.data_root / 'outputs' / 'bem-exports'
                     bem_out_dir.mkdir(parents=True, exist_ok=True)
@@ -455,7 +453,7 @@ class DownloadManager:
                     for mod_p in targets:
                         out_bem = bem_out_dir / f'{sanitize_package_id(Path(mod_p).name)}.bem'
                         try:
-                            rep = convert_efmi_to_bem(
+                            rep = convert_efmi_to_bem_auto(
                                 Path(mod_p),
                                 out_bem,
                                 data_root=self.ctx.data_root,

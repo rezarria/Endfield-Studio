@@ -719,10 +719,17 @@ def convert_with_fixes(
         if cp.returncode != 0:
             raise RuntimeError(f'validate failed: {cp.stdout[-1500:]} {cp.stderr[-1500:]}')
 
+    if manifest.get('texture_slots'):
+        format_version = '1.2'
+    elif manifest.get('option_groups'):
+        format_version = '1.1'
+    else:
+        format_version = '1.0'
     return {
         'ok': True,
         'output': str(out_file),
         'profile': profile,
+        'format_version': format_version,
         'package_id': manifest.get('package_id'),
         'character_id': catalog.get('character_id'),
         'meshes': len(manifest.get('meshes') or []),
@@ -731,3 +738,57 @@ def convert_with_fixes(
         'texture_slots': len(manifest.get('texture_slots') or []),
         'size_bytes': out_file.stat().st_size,
     }
+
+
+def convert_efmi_to_bem_auto(
+    mod_dir: Path | str,
+    output_path: Path | str,
+    *,
+    data_root: Path,
+    resource_root: Path | None = None,
+    character: str | None = None,
+    name: str | None = None,
+    author: str = '',
+    bem_tools_dir: Path | str | None = None,
+    enable_options: bool = True,
+    enable_morphs: bool = True,
+) -> dict[str, Any]:
+    """Use the forge pipeline for supported Yvonne layouts; otherwise keep stock conversion."""
+    tools: Path | None = None
+    if bem_tools_dir:
+        try:
+            tools = _resolve_bem_tools(bem_tools_dir)
+        except FileNotFoundError:
+            tools = None
+    else:
+        from studio.ecosystems.bem.catalog import discover_catalog_dirs
+        for cdir in discover_catalog_dirs(data_root, resource_root):
+            parent = cdir.parent
+            if (parent / 'BetterEndfieldNext.BemConverter.exe').is_file():
+                tools = parent
+                break
+    if enable_options and enable_morphs and tools is not None and (
+        not character or str(character).lower() in ('chr_0017_yvonne', 'yvonne', '伊冯')
+    ):
+        parsed = parse_mod(Path(mod_dir).expanduser().resolve())
+        catalogs = load_catalogs(data_root, resource_root, tools)
+        if catalogs:
+            catalog, _matched, _skipped = match_efmi_mod_to_catalog(parsed, catalogs)
+            if catalog.get('character_id') == 'chr_0017_yvonne':
+                try:
+                    detect_profile(parsed, catalog)
+                except ValueError:
+                    pass
+                else:
+                    return convert_with_fixes(
+                        mod_dir, output_path,
+                        data_root=data_root, resource_root=resource_root,
+                        bem_tools_dir=tools, name=name, author=author,
+                    )
+    return cv.convert_efmi_to_bem(
+        Path(mod_dir), Path(output_path),
+        data_root=data_root, resource_root=resource_root,
+        character=character, name=name, author=author,
+        bem_tools_dir=tools,
+        enable_options=enable_options, enable_morphs=enable_morphs,
+    )

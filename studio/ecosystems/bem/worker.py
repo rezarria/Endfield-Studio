@@ -8,7 +8,8 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from studio.ecosystems.bem.converter import convert_efmi_to_bem, sanitize_package_id
+from studio.ecosystems.bem.converter import sanitize_package_id
+from studio.ecosystems.bem.forge import convert_efmi_to_bem_auto
 from studio.ecosystems.bem.library import import_bem_source
 from studio.paths import DATA_ROOT_ENV, export_data_root_env, resource_root
 
@@ -112,7 +113,7 @@ def run_bem_convert_cli(argv: list[str] | None = None) -> int:
         )
         resolver.install_bem_tools()
 
-    report = convert_efmi_to_bem(
+    report = convert_efmi_to_bem_auto(
         mod_dir,
         out_path,
         data_root=droot,
