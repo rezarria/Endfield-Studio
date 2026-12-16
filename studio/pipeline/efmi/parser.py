@@ -20,6 +20,7 @@ from studio.pipeline.efmi.command_parser import TextureHelperTracer  # noqa: F40
 from studio.pipeline.efmi.command_parser import collect_component_draws
 from studio.pipeline.efmi.command_parser import drop_shader_variant_draws
 from studio.pipeline.efmi.command_parser import harvest_variable_dispatch_textures
+from studio.pipeline.efmi.command_parser import infer_shadow_ps_tokens
 from studio.pipeline.efmi.command_parser import replay_external_draws
 from studio.pipeline.efmi.component_scan import build_section_map
 from studio.pipeline.efmi.component_scan import discover_component_entrypoints
@@ -693,6 +694,7 @@ def parse_mod(root: Path, ini_name: str | None = None) -> ParsedMod:
     }
 
     section_map = build_section_map(all_sections)
+    shadow_ps_tokens = infer_shadow_ps_tokens(all_sections, resources)
 
     var_dispatch_textures, var_dispatch_all = harvest_variable_dispatch_textures(
         all_sections, resources, defaults, infer_texture_kind
@@ -750,6 +752,7 @@ def parse_mod(root: Path, ini_name: str | None = None) -> ParsedMod:
             | set(persist_variables)
             | set(toggle_aliases)
         ),
+        shadow_ps_tokens=shadow_ps_tokens,
     )
 
     replay_external_draws(
@@ -775,6 +778,8 @@ def parse_mod(root: Path, ini_name: str | None = None) -> ParsedMod:
             | set(persist_variables)
             | set(toggle_aliases)
         ),
+        trace_texture_helper=_trace_texture_helper,
+        shadow_ps_tokens=shadow_ps_tokens,
     )
 
     parse_raw_crossib_components(
@@ -788,6 +793,7 @@ def parse_mod(root: Path, ini_name: str | None = None) -> ParsedMod:
         infer_texture_kind=infer_texture_kind,
         resolve_ttl_alpha=resolve_ttl_alpha,
         dynamic_variables=dynamic_variables,
+        shadow_ps_tokens=shadow_ps_tokens,
     )
 
     harvest_component_id_texture_overrides(

@@ -154,10 +154,15 @@ def parse_raw_crossib_components(
     infer_texture_kind=None,
     resolve_ttl_alpha=None,
     dynamic_variables=None,
+    shadow_ps_tokens=None,
 ) -> None:
     """Parse raw XXMI/CrossIB ``[TextureOverride_*]`` components when no EFMI entrypoints exist."""
     if components:
         return
+    shadow_tokens = shadow_ps_tokens or ()
+
+    def _shadow_only_guard(cond: str) -> bool:
+        return _is_shadow_only_guard(cond, shadow_tokens)
 
     mesh_comment_re = re.compile(r';\s*\[mesh:([^\]]+)\]\s*\[vertex_count:(\d+)\]')
     raw_section_re = re.compile(
@@ -568,7 +573,7 @@ def parse_raw_crossib_components(
                             f = frame_stack[-1]
                             cur_c = local_branches.conditions[-1]
                             f[3].append((cur_c, dict(f[4])))
-                            if not _is_shadow_only_guard(cur_c) and default_condition_visible(
+                            if not _shadow_only_guard(cur_c) and default_condition_visible(
                                 _full_conditions(), defaults, dynamic_set
                             ):
                                 f[12] = (
@@ -600,7 +605,7 @@ def parse_raw_crossib_components(
                             f = frame_stack[-1]
                             cur_c = local_branches.conditions[-1]
                             f[3].append((cur_c, dict(f[4])))
-                            if not _is_shadow_only_guard(cur_c) and default_condition_visible(
+                            if not _shadow_only_guard(cur_c) and default_condition_visible(
                                 _full_conditions(), defaults, dynamic_set
                             ):
                                 f[12] = (
@@ -651,7 +656,7 @@ def parse_raw_crossib_components(
                                 arms.append((closing, dict(cur_delta)))
                                 if (
                                     default_ttl is None
-                                    and not _is_shadow_only_guard(closing)
+                                    and not _shadow_only_guard(closing)
                                     and default_condition_visible(
                                         [*outer_c, closing],
                                         defaults,

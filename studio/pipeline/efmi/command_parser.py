@@ -892,33 +892,209 @@ def _resolve_tracked_conditions(
     return kept, False
 
 
-def _is_shadow_only_guard(cond: str) -> bool:
+_PS_EQ_ATOM_RE = re.compile(
+    r'^ps\s*==\s*(\$?[\\\w.]+)\s*$', re.IGNORECASE
+)
+_FILTER_INDEX_RE = re.compile(
+    r'^filter_index\s*=\s*([^\s;]+)', re.IGNORECASE
+)
+_GLOBAL_SHADOW_RE = re.compile(
+    r'^global\s+(?:persist\s+)?\$([\\\w]+)\s*=\s*([^\s;]+)', re.IGNORECASE
+)
+_VERTEX_BIND_RE = re.compile(
+    rf'^(?:ib|vb[0-3])\s*=\s*{_REF_KW}(Resource[^\s,;]+)', re.IGNORECASE
+)
+
+
+def _normalize_ps_filter_token(token: str) -> str:
+    return str(token or '').strip().casefold()
+
+
+def _is_shadow_ps_filter(token: str, shadow_ps_tokens=None) -> bool:
+    """Return True for a symbolic or inferred shadow pixel-shader filter."""
+    norm = _normalize_ps_filter_token(token)
+    if not norm:
+        return False
+    if shadow_ps_tokens and norm in shadow_ps_tokens:
+        return True
+    if norm.startswith('$'):
+        leaf = norm.rsplit('\\', 1)[-1]
+        if 'shadow' in leaf:
+            return True
+    return False
+
+
+def _positive_ps_equalities(cond: str) -> set[str]:
+    """Collect positive ``ps == <filter>`` atoms from one guard expression."""
+    text = _strip_parens(str(cond or '').strip())
+    if not text:
+        return set()
+    or_parts = _split_top_or(text)
+    if len(or_parts) > 1:
+        result: set[str] = set()
+        for part in or_parts:
+            result.update(_positive_ps_equalities(part))
+        return result
+    and_parts = _split_top_and(text)
+    if len(and_parts) > 1:
+        result = set()
+        for part in and_parts:
+            result.update(_positive_ps_equalities(part))
+        return result
+    if text.startswith('!'):
+        return set()
+    match = _PS_EQ_ATOM_RE.fullmatch(text)
+    if match:
+        return {_normalize_ps_filter_token(match.group(1))}
+    return set()
+
+
+def _resource_name_is_shadow(name: str, resources) -> bool:
+    if not name:
+        return False
+    if 'shadow' in str(name).casefold():
+        return True
+    rd = (resources or {}).get(name)
+    if rd is None:
+        return False
+    filename = (
+        getattr(rd, 'normalized_filename', None)
+        or getattr(rd, 'filename', '')
+        or ''
+    )
+    return 'shadow' in str(filename).casefold()
+
+
+def infer_shadow_ps_tokens(sections, resources=None) -> set[str]:
+    """Infer pixel-shader filter tokens that select shadow-only passes.
+
+    No numeric filter index is hardcoded.  Evidence comes from the mod itself:
+    - ``[ShaderRegex*Shadow*]`` / ``[ShaderOverride*Shadow*]`` sections with a
+      ``filter_index = ...`` declaration;
+    - shadow-named global constants such as ``global $RabbitFXShadow = ...``;
+    - vertex-buffer bindings of a ``*Shadow*`` resource inside a branch guarded
+      by ``ps == <filter>`` (for example ``Resource...Position_Shadow`` bound
+      under a ``ps == ... || rt_width == rt_height`` shadow branch).
+    """
+    tokens: set[str] = set()
+    constants: dict[str, str] = {}
+
+    for sec in sections or ():
+        for raw in getattr(sec, 'lines', ()) or ():
+            stripped = str(raw).partition(';')[0].strip()
+            if not stripped:
+                continue
+            match = _GLOBAL_SHADOW_RE.match(stripped)
+            if match:
+                constants['$' + match.group(1).casefold()] = (
+                    match.group(2).strip().casefold()
+                )
+
+    def add(token: str) -> None:
+        norm = _normalize_ps_filter_token(token)
+        if not norm:
+            return
+        tokens.add(norm)
+        resolved = constants.get(norm)
+        if resolved and re.fullmatch(r'-?\d+(?:\.\d+)?', resolved):
+            tokens.add(resolved)
+
+    for sec in sections or ():
+        sec_name = str(getattr(sec, 'name', '') or '')
+        if 'shadow' in sec_name.casefold():
+            kv = getattr(sec, 'kv', {}) or {}
+            filter_value = kv.get('filter_index')
+            if filter_value:
+                add(filter_value)
+            for raw in getattr(sec, 'lines', ()) or ():
+                stripped = str(raw).partition(';')[0].strip()
+                match = _FILTER_INDEX_RE.match(stripped)
+                if match:
+                    add(match.group(1))
+        for raw in getattr(sec, 'lines', ()) or ():
+            stripped = str(raw).partition(';')[0].strip()
+            if not stripped:
+                continue
+            match = _GLOBAL_SHADOW_RE.match(stripped)
+            if match and 'shadow' in match.group(1).casefold():
+                add(match.group(2))
+
+    for sec in sections or ():
+        tracker = BranchTracker()
+        for raw in getattr(sec, 'lines', ()) or ():
+            stripped = str(raw).partition(';')[0].strip()
+            if not stripped:
+                continue
+            low = stripped.casefold()
+            if low.startswith('if '):
+                tracker.push_if(stripped[3:].strip())
+                continue
+            if low.startswith('elif '):
+                tracker.next_elif(stripped[5:].strip())
+                continue
+            if low.startswith('else if '):
+                tracker.next_elif(stripped[8:].strip())
+                continue
+            if low == 'else':
+                tracker.next_else()
+                continue
+            if low.startswith('endif'):
+                tracker.pop_endif()
+                continue
+            bind = _VERTEX_BIND_RE.match(stripped)
+            if bind and _resource_name_is_shadow(bind.group(1), resources):
+                for cond in tracker.conditions:
+                    for token in _positive_ps_equalities(cond):
+                        add(token)
+    return tokens
+
+
+def _is_shadow_only_guard(cond: str, shadow_ps_tokens=None) -> bool:
     """Return True when ``cond`` marks a shadow/depth-only render pass.
 
     Covers ``o0 === null`` (no colour target), ``rt_width == rt_height``
-    (square render targets are shadow maps in EFMI dumper passes) and
+    (square render targets are shadow maps in EFMI dumper passes),
     ``*->Format == DXGI_FORMAT_D16_UNORM`` (depth-buffer passes such as
-    white-shadow casts).  Each ``&&`` conjunct is checked individually and
-    negated forms (``!(od->Format == DXGI_FORMAT_D16_UNORM)``) are ignored —
-    they assert the colour pass, not the shadow pass.
+    white-shadow casts) and ``ps == <shadow filter>`` when the filter token is
+    proven shadow-only by the mod's own shader/resource declarations
+    (``shadow_ps_tokens`` or a shadow-named symbolic filter).  For conjunctions
+    (``&&``) one shadow-only conjunct is enough; for disjunctions (``||``)
+    every arm must be shadow-only.  Negated forms assert the colour pass and
+    are ignored.
     """
-    for conjunct in _split_top_and(str(cond)):
-        c = _strip_parens(conjunct.strip())
+    tokens = shadow_ps_tokens or ()
+
+    def _check(text: str) -> bool:
+        if not text:
+            return False
+        or_parts = _split_top_or(text)
+        if len(or_parts) > 1:
+            return all(_check(part) for part in or_parts)
+        stripped = _strip_parens(text)
+        if stripped != text and stripped:
+            return _check(stripped)
+        and_parts = _split_top_and(text)
+        if len(and_parts) > 1:
+            return any(_check(part) for part in and_parts)
+        c = stripped
         negated = c.startswith('!')
         if negated:
             c = _strip_parens(c[1:].strip())
         low = c.lower()
         if 'o0 === null' in low:
-            if not negated:
-                return True
-            continue
+            return not negated
         if negated:
-            continue
+            return False
         if re.fullmatch(r'rt_width\s*==\s*rt_height', low):
+            return True
+        ps_match = _PS_EQ_ATOM_RE.fullmatch(c)
+        if ps_match and _is_shadow_ps_filter(ps_match.group(1), tokens):
             return True
         if re.fullmatch(r'[a-z0-9_.\[\]]+->format\s*==\s*dxgi_format_d16_unorm', low):
             return True
-    return False
+        return False
+
+    return _check(str(cond or '').strip())
 
 
 class TextureHelperTracer:
@@ -1167,6 +1343,9 @@ class TextureHelperTracer:
                 ):
                     if default_condition_visible(h_conds, self.defaults) or kind not in out_textures:
                         out_textures[kind] = res_name
+                    cond_str = user_condition_key(h_conds)
+                    if cond_str:
+                        direct_colors.setdefault(cond_str, {})[kind] = res_name
                 continue
             pm = ps_assign_re.match(st)
             if pm:
@@ -1367,8 +1546,13 @@ def collect_component_draws(
     dynamic_variables=None,
     dds_dims=None,
     protected_variables=None,
+    shadow_ps_tokens=None,
 ):
     """Collect DrawRange records across active component draw command lists."""
+    shadow_tokens = shadow_ps_tokens or ()
+
+    def _shadow_only_guard(cond: str) -> bool:
+        return _is_shadow_only_guard(cond, shadow_tokens)
     external_invocations: list[
         tuple[str, int, list[str], dict[str, str], dict[str, str], list[tuple[tuple[str, ...], str]]]
     ] = []
@@ -1531,7 +1715,7 @@ def collect_component_draws(
             # returns the colour pass to native vanilla textures.  Letting those
             # bindings into the colour-material state machine poisons every mesh
             # drawn by the nested ``run`` with the shadow-pass texture.
-            if any(_is_shadow_only_guard(c) for c in branches.conditions):
+            if any(_shadow_only_guard(c) for c in branches.conditions):
                 return
             if _is_secondary_filter_slot(from_ps_slot, current_texture_refs, kind):
                 return
@@ -1759,7 +1943,7 @@ def collect_component_draws(
                     cur_cond = branches.conditions[-1]
                     tex_stack[-1].record_arm(cur_cond, branches.frames[-1][1], current_ps_slots)
                     if (
-                        not _is_shadow_only_guard(cur_cond)
+                        not _shadow_only_guard(cur_cond)
                         and not is_non_lod0_branch(branches.conditions)
                     ):
                         if (
@@ -1808,7 +1992,7 @@ def collect_component_draws(
                     cur_cond = branches.conditions[-1]
                     tex_stack[-1].record_arm(cur_cond, branches.frames[-1][1], current_ps_slots)
                     if (
-                        not _is_shadow_only_guard(cur_cond)
+                        not _shadow_only_guard(cur_cond)
                         and not is_non_lod0_branch(branches.conditions)
                     ):
                         if (
@@ -1863,7 +2047,7 @@ def collect_component_draws(
                         frame.record_arm(last_cond, guard, current_ps_slots)
                         full_last = [*frame.outer_conditions, last_cond]
                         if (
-                            not _is_shadow_only_guard(last_cond)
+                            not _shadow_only_guard(last_cond)
                             and not is_non_lod0_branch(full_last)
                         ):
                             if (
@@ -2083,7 +2267,7 @@ def collect_component_draws(
                 if (
                     pass_stack not in comp.pass_through_conditions
                     and not any(
-                        _is_shadow_only_guard(c) for c in condition_stack
+                        _shadow_only_guard(c) for c in condition_stack
                     )
                 ):
                     comp.pass_through_conditions.append(pass_stack)
@@ -2114,7 +2298,7 @@ def collect_component_draws(
                 code,
                 re.IGNORECASE,
             ):
-                if not any(_is_shadow_only_guard(c) for c in condition_stack):
+                if not any(_shadow_only_guard(c) for c in condition_stack):
                     active_cutouts = []
                 continue
 
@@ -2236,7 +2420,7 @@ def collect_component_draws(
                     for tf in tex_stack:
                         tf.had_draw = True
                     if is_non_lod0_branch(condition_stack) or any(
-                        _is_shadow_only_guard(c) for c in condition_stack
+                        _shadow_only_guard(c) for c in condition_stack
                     ):
                         continue
                     draw_resources = dict(current_resources)
@@ -2428,7 +2612,7 @@ def collect_component_draws(
                             )
                         )
                     ):
-                        if any(_is_shadow_only_guard(c) for c in condition_stack):
+                        if any(_shadow_only_guard(c) for c in condition_stack):
                             continue
                         if 'bindfxmap' in helper_low and not _filter_user_conditions(
                             condition_stack, dynamic_cf
@@ -2474,7 +2658,7 @@ def collect_component_draws(
                                 ConditionExpr(ck), {}
                             ).update(cv)
                     if has_ext_draws and any(
-                        _is_shadow_only_guard(c) for c in condition_stack
+                        _shadow_only_guard(c) for c in condition_stack
                     ):
                         continue
                     if has_ext_draws:
@@ -2519,7 +2703,7 @@ def collect_component_draws(
                 tf.had_draw = True
             if is_non_lod0_branch(condition_stack):
                 continue
-            if any(_is_shadow_only_guard(c) for c in condition_stack):
+            if any(_shadow_only_guard(c) for c in condition_stack):
                 continue
             if count <= 3:
                 comp.degenerate_draw_count += 1
@@ -2607,8 +2791,14 @@ def replay_external_draws(
     key_swaps=None,
     dynamic_variables=None,
     protected_variables=None,
+    trace_texture_helper=None,
+    shadow_ps_tokens=None,
 ) -> None:
     """Replay external ``run = CommandList* / CustomShader*`` draw helpers."""
+    shadow_tokens = shadow_ps_tokens or ()
+
+    def _shadow_only_guard(cond: str) -> bool:
+        return _is_shadow_only_guard(cond, shadow_tokens)
     external_draw_seen: set[tuple] = set()
     defaults_map = dict(defaults or {})
     dynamic_set = set(dynamic_variables or ())
@@ -2641,6 +2831,39 @@ def replay_external_draws(
             )
     deduped_sections = list({id(s): s for s in section_map.values()}.values())
     resolve_pool_copy = make_pool_copy_resolver(deduped_sections, components)
+
+    def _section_direct_draws(sec) -> bool:
+        return any(
+            draw_re.search(raw.strip())
+            or 'drawindexed' in raw.lower()
+            or ttl_run_re.match(raw.strip())
+            for raw in getattr(sec, 'lines', ())
+        )
+
+    def _section_has_draw_subtree(
+        section_name: str,
+        seen: set[tuple[str, str]] | None = None,
+        depth: int = 0,
+    ) -> bool:
+        if depth >= 8:
+            return False
+        sec = resolve_section_name(section_map, section_name)
+        if sec is None:
+            return False
+        if seen is None:
+            seen = set()
+        key = (str(getattr(sec, 'namespace', '') or '').casefold(), sec.name.casefold())
+        if key in seen:
+            return False
+        seen.add(key)
+        if _section_direct_draws(sec):
+            return True
+        for raw in getattr(sec, 'lines', ()):
+            st = raw.partition(';')[0].strip()
+            rm = re.fullmatch(r'run\s*=\s*(\S+)', st, re.IGNORECASE)
+            if rm and _section_has_draw_subtree(rm.group(1), seen, depth + 1):
+                return True
+        return False
 
     def append_external_draws(
         section_name: str,
@@ -2690,6 +2913,10 @@ def replay_external_draws(
         )
         target_resources = dict(inherited_resources)
         target_texture_refs = dict(inherited_textures)
+        target_color_bindings = {
+            ConditionExpr(k): dict(v)
+            for k, v in (inherited_colors or {}).items()
+        }
         runtime_slots = dict(inherited_runtime_slots or {})
         slot_branches = []
         for key, value in target_resources.items():
@@ -2855,30 +3082,55 @@ def replay_external_draws(
                 if (
                     resolve_section_name(section_map, nested_name) is not None
                     and not any(
-                        _is_shadow_only_guard(c)
+                        _shadow_only_guard(c)
                         for c in prefix_conditions + local_conditions
                     )
                 ):
-                    append_external_draws(
-                        nested_name,
-                        prefix_conditions + local_conditions,
-                        target_component,
-                        dict(target_resources),
-                        dict(target_texture_refs),
-                        depth + 1,
-                        local_variables,
-                        runtime_slots,
-                        inherited_cutouts,
-                        inherited_colors,
-                        (
-                            pending_ttl_first,
-                            pending_ttl_count,
-                            pending_ttl_alpha,
-                            pending_ttl_alpha_expr,
-                            pending_ttl_mask_channel,
-                        ),
-                        inherited_mask,
-                    )
+                    if (
+                        trace_texture_helper is not None
+                        and not _section_has_draw_subtree(nested_name)
+                    ):
+                        # Texture-routing helper inside a draw callback (e.g.
+                        # Midnight Serenade's CommandList_SetTextures_ComponentN):
+                        # apply its base textures and conditional switch arms to
+                        # subsequent draws instead of discarding them with the
+                        # drawless recursion.
+                        helper_tex: dict[str, str] = {}
+                        helper_colors: dict[str, dict[str, str]] = {}
+                        trace_texture_helper(
+                            nested_name,
+                            helper_tex,
+                            helper_colors,
+                            var_env=dict(local_variables),
+                        )
+                        if helper_tex:
+                            target_texture_refs.update(helper_tex)
+                        if helper_colors:
+                            for cond_expr, arm in helper_colors.items():
+                                target_color_bindings.setdefault(
+                                    ConditionExpr(str(cond_expr)), {}
+                                ).update(arm)
+                    else:
+                        append_external_draws(
+                            nested_name,
+                            prefix_conditions + local_conditions,
+                            target_component,
+                            dict(target_resources),
+                            dict(target_texture_refs),
+                            depth + 1,
+                            local_variables,
+                            runtime_slots,
+                            inherited_cutouts,
+                            target_color_bindings,
+                            (
+                                pending_ttl_first,
+                                pending_ttl_count,
+                                pending_ttl_alpha,
+                                pending_ttl_alpha_expr,
+                                pending_ttl_mask_channel,
+                            ),
+                            inherited_mask,
+                        )
                 continue
 
             ttl_value = ttl_value_re.match(code)
@@ -2932,7 +3184,7 @@ def replay_external_draws(
             conditions = prefix_conditions + local_conditions
             if is_non_lod0_branch(conditions):
                 continue
-            if any(_is_shadow_only_guard(c) for c in conditions):
+            if any(_shadow_only_guard(c) for c in conditions):
                 continue
             conditions, _dead_branch = _resolve_tracked_conditions(
                 conditions, local_variables, defaults_map, replay_switch_cf,
@@ -2999,7 +3251,7 @@ def replay_external_draws(
             draw_cutouts = list(inherited_cutouts or ())
             draw_colors = {
                 ConditionExpr(k): dict(v)
-                for k, v in (inherited_colors or {}).items()
+                for k, v in target_color_bindings.items()
             }
             key = (
                 target_component,

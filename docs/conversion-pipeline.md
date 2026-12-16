@@ -31,6 +31,7 @@
 - 同一 Component 内可以在两条 draw 之间重新绑定 buffer/texture，解析和重建必须按 draw 使用 snapshot；材质分支合并（`studio/pipeline/efmi/material_setters.py`）会对合取式去重并剪枝 `G && !G` 矛盾分支，防止多段 `CommandListSuperSet`/`SuperRestore` 引发指数级 draw 爆炸；
 - 对象系统 EFMI 常用 `CommandList450 = ref CommandListNNN` + callback 间接分发。绑定 `ib/vb*` 的中间 CommandList 即使自身没有 `drawindexed`，也必须作为 draw root 回放，并把 buffer、贴图和整数变量状态传入最终 `CustomShader`/绘制 helper；否则会出现 Component 有 draw 但完全没有几何资源的断链；
 - 分支内的整数 draw range 变量（如 `$v954/$v955`）按分支作用域捕获，不能跨 sibling arm 泄漏；对象系统 `CustomShaderP1..Pn` 只是同一视觉 draw 的 pass 实现 fan-out，若普通 fallback 绘制同一 IB range/材质，转换时折叠为一个 mesh。`ps ==`、`vs ==`、`ps/vs->cb_size` 这类纯 shader 变体在几何与材质相同的时候也会迭代折叠并剥离开工写出的 shader guard，避免同一三角形在 EFF 中并行重复导出；
+- 阴影/颜色 pass 守卫按语义剪枝：`o0 === null`、`rt_width == rt_height`、`*->Format == DXGI_FORMAT_D16_UNORM` 以及 `ps == <shadow filter>`（filter token 必须由 Mod 自身证据判定：shadow 命名变量、含 `shadow` 的 ShaderRegex/ShaderOverride `filter_index`、shadow 命名全局常量值，或分支内绑定 `*Shadow*` 顶点缓冲；不硬编码具体数字）按 shadow-only 处理；合取 `&&` 任一 shadow 即可，析取 `||` 必须全部分支均为 shadow；`ps != <shadow filter> && rt_width != rt_height` 颜色 pass 保留并只剥离 pass 条件，避免 shadow draw（含 `Position_Shadow`）泄漏到主通道与 body/lower 网格重叠；
 - `drawindexed=0` 是空绘制，`count<=3` 在角色样例中是隐藏原组件的退化占位；
 - 被 EFMI 拦截但没有重绘的 Component 应输出 `handling=skip`，不能凭空保留官方 mesh；
 - `[Key*]` section 中 simple `$var == N` 替代变体可通过 `--efmi-switches` 导出为 EFF key switch；不再只支持变量名 `$swapkey*`，三状态 key 的空状态表示隐藏部件。
@@ -73,6 +74,7 @@
 - 每个 draw 的 polygon `material_index` 使用命中的官方 submesh/material slot，不能统一写 0；
 - `Diffuse → _BaseMap`；仅有 `texture_scale/offset` 元数据不足以证明可导出贴图槽——若材质完全没有任何真实 `eiem_texture.*` 绑定，上游 authoring 没有可复用的贴图模板，应跳过该 override 而不是让整次导出硬失败（Endministrator Chromium 的 hairshadow 即为此类）；
 - 非绘制 helper 中直接绑定最终资源的高槽位 `ps-t70/71/72` 会按资源语义进入同一材质链路，save/restore 包装只恢复状态、不会在 draw 前错误清空绑定；
+- 外部 draw callback 内通过 `run = CommandList_SetTextures_ComponentN` 调用的无 draw RabbitFX 贴图路由 helper 在回放时求值：基础 `Resource\RabbitFX\Diffuse/NormalMap/LightMap` 写入后续 draw，`$s6/$s7` 等 `if/elif/else` 贴图臂写入 `color_bindings`，导出为对应材质与开关变体；
 - `NormalMap → _BumpMap`；donor 无 `_BumpMap` 但有 `_SplitNormalMap` 时使用后者；两者都没有则跳过 normal override 并写 warning；
 - `LightMap → _MetallicGlossMap`，这是当前近似；
 - EFMI DDS 直接传给上游 exporter，干净的 RGBA8/BC5/BC7 DDS 会字节级 passthrough；若源 Mod 包含 `EFF_Blender` 不接受的 BC1/BC3 (DXT1/DXT5) 等格式，导出前会自动经 `texconv.exe` 转码为 `BC7_UNORM_SRGB`（`_BaseMap`）或 `BC7_UNORM`（法线/光照图）；

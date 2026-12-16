@@ -77,6 +77,7 @@ Component 由 EFMI command list 定义，常见字段：
 当前重建会为每个 draw range 生成一个独立 mesh。暂时按 `np.unique(ib[first:first+count])` 提取 compact vertex set；这意味着共享顶点或异常 draw range 必须单独审计。`vb0/vb1/vb2` 不要求等长：D3D11 各 vertex stream 本来可以独立定长，合法 mod 可能复用长 position/blend stream 同时绑定较短的 UV stream（Si_Ink_Mist Component14）；校验标准是 draw range 实际引用的最大 vertex index 不得越出最短 stream，而不是所有 stream 长度相等。
 
 EFMI 1.45/1.46 样例中已确认 command list 是状态式的：同一个 `CommandList_Draw_Component<N>` 内可以在两条 draw 之间重新绑定 `ib/vb0/vb1/vb2`，也可以重新绑定 RabbitFx/EFMITTL/ps-t* 贴图。解析器按 draw 保存 resource/texture snapshot，且只有非 LOD0 分支（如 `$lod_level == 1`）不覆盖 LOD0 buffer；`if $lod_level == 0` 内的跨组件 buffer 切换必须正常更新 `vb0/vb1/vb2`（否则会用错误组件的 VB 解码新 IB 导致几何炸模）。在 Raw XXMI 的 `if $var == N` 分支内，`ps-t*` 贴图绑定严格按分支作用域隔离，避免自定义发型贴图泄漏到原皮分支。
+- 外部 draw callback 内 `run = CommandList_SetTextures_ComponentN` 这类无 draw RabbitFX 贴图路由 helper 会在回放时把基础 `Resource\RabbitFx\*` 贴图与用户开关条件臂（如 `$s6/$s7` 的 `if/elif/else` 资源选择）传入后续 draw 的 `texture_refs` / `color_bindings`；`ps == <shadow filter>` / `rt_width == rt_height`（含 `||` 组合）按 shadow-pass 剪枝，`ps != <shadow filter> && rt_width != rt_height` 作为颜色 pass 保留。shadow filter token 由 Mod 自身声明推断（shadow 命名变量/常量、含 `shadow` 的 shader override `filter_index` 或 shadow 顶点缓冲绑定），不硬编码具体数字。
 
 `drawindexed = 0, 0, 0` 是空绘制；`count <= 3` 的三角形在角色样例中是隐藏原组件的退化占位，不作为可见几何重建，但解析器会在 Component 上累计 `degenerate_draw_count` 作为“确实出现过退化 draw”的证据。匹配了官方 mesh 但没有重建 draw 的 Component 仍会在导出时隐藏对应官方 mesh。
 

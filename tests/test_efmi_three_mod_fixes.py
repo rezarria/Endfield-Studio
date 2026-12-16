@@ -44,6 +44,24 @@ class ShadowGuardTests(unittest.TestCase):
                 '$enabled == 1 && od->Format == DXGI_FORMAT_D16_UNORM'
             )
         )
+        self.assertTrue(_is_shadow_only_guard('ps == $RabbitFXShadow'))
+        self.assertTrue(
+            _is_shadow_only_guard('ps == $\\SomeNS\\ShadowFilter')
+        )
+        self.assertTrue(
+            _is_shadow_only_guard('ps == 4242.5', {'4242.5'})
+        )
+        self.assertTrue(
+            _is_shadow_only_guard(
+                'ps == 4242.5 || rt_width == rt_height', {'4242.5'}
+            )
+        )
+        self.assertTrue(
+            _is_shadow_only_guard(
+                '(ps == 4242.5 || rt_width == rt_height) && $enabled == 1',
+                {'4242.5'},
+            )
+        )
 
     def test_non_shadow_guards(self):
         self.assertFalse(_is_shadow_only_guard('rt_width != rt_height'))
@@ -61,6 +79,16 @@ class ShadowGuardTests(unittest.TestCase):
             )
         )
         self.assertFalse(_is_shadow_only_guard('$swapkey0 == 0'))
+        self.assertFalse(_is_shadow_only_guard('ps == 4242.5'))
+        self.assertFalse(_is_shadow_only_guard('ps != 4242.5'))
+        self.assertFalse(
+            _is_shadow_only_guard('ps != 4242.5 && rt_width != rt_height')
+        )
+        self.assertFalse(
+            _is_shadow_only_guard(
+                'ps == 4242.5 || $swapkey0 == 1', {'4242.5'}
+            )
+        )
 
 
 class CrossNamespaceVariableTests(unittest.TestCase):
